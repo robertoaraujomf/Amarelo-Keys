@@ -46,7 +46,7 @@ except ImportError:
     HAS_XTEST = False
 
 APP_NAME = "Amarelo Keys"
-VERSION = "1.0.5"
+VERSION = "1.0.6"
 
 CONFIG_DIR = Path.home() / ".config" / "amarelo-keys"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -600,21 +600,19 @@ class GlobalHotkeyListener(QThread):
             self._sticky_release_pending = True
 
     def set_overlay_active(self, active):
+        """Track overlay state. Keyboard grabbing is intentionally disabled to
+        prevent system-wide input lockups; Insert toggles the overlay and mouse
+        click selects the key."""
         with self._grab_lock:
             self.overlay_active = active
-            # Also try to grab immediately from main thread for faster response
-            if self.kbd:
+            # Always release any previous grab.
+            if self.kbd and self._keyboard_grabbed:
                 try:
-                    if active:
-                        self.kbd.grab()
-                        self._keyboard_grabbed = True
-                        print("DEBUG: Keyboard grabbed (from main thread)", flush=True)
-                    elif self._keyboard_grabbed:
-                        self.kbd.ungrab()
-                        self._keyboard_grabbed = False
-                        print("DEBUG: Keyboard ungrabbed (from main thread)", flush=True)
+                    self.kbd.ungrab()
+                    print("DEBUG: Keyboard ungrabbed (overlay state change)", flush=True)
                 except Exception as e:
-                    print(f"DEBUG: immediate grab/ungrab error: {e}", flush=True)
+                    print(f"DEBUG: ungrab error: {e}", flush=True)
+                self._keyboard_grabbed = False
         self._sticky_release_pending = True
         self._sticky_reset_pending = True
 
@@ -769,20 +767,14 @@ class GlobalHotkeyListener(QThread):
                         self._sticky_release_on_next = False
                     self._emit_modifiers()
 
-                if should_grab and not already_grabbed:
-                    try:
-                        kbd.grab()
-                        with self._grab_lock:
-                            self._keyboard_grabbed = True
-                        print("DEBUG: Keyboard grabbed (in thread)", flush=True)
-                    except Exception as e:
-                        print(f"DEBUG: keyboard grab failed: {e}", flush=True)
-                elif not should_grab and already_grabbed:
+                # Safety: never hold an evdev grab (it can hard-lock the session).
+                # If a grab is somehow active, release it.
+                if already_grabbed:
                     try:
                         kbd.ungrab()
                         with self._grab_lock:
                             self._keyboard_grabbed = False
-                        print("DEBUG: Keyboard ungrabbed (in thread)", flush=True)
+                        print("DEBUG: Keyboard ungrabbed (safety release)", flush=True)
                     except Exception as e:
                         print(f"DEBUG: keyboard ungrab failed: {e}", flush=True)
 
@@ -1117,7 +1109,9 @@ class ConfigWindow(QMainWindow):
             self.hotkey_listener.key_pressed.connect(self.selection_window.on_global_key_pressed)
             self.hotkey_listener.modifiers_changed.connect(
                 self.selection_window.on_modifiers_changed, type=Qt.QueuedConnection)
-            self.hotkey_listener.set_overlay_active(True)
+            # Do not grab the keyboard: overlay selection is click-driven and grabbing
+            # the evdev device can hard-lock input if the UI stalls.
+            self.hotkey_listener.set_overlay_active(False)
         self.selection_window.show()
 
     def on_selection_closed(self):
@@ -1379,21 +1373,24 @@ class SelectionWindow(QWidget):
     def execute_item(self, index):
         if 0 <= index < len(self.items):
             item = self.items[index]
-            print(f"EXE: {item.name} xkey={item.xkey}, target_window={self.target_window}")
-            # Hide overlay first
+            target_window = self.target_window
+            print(f"EXE: {item.name} xkey={item.xkey}, target_window={target_window}")
+            # Hide overlay and release grab immediately to avoid keyboard lockups.
             self.hide()
-            # Immediately restore focus to target window
-            if self.target_window:
-                print(f"RESTORE FOCUS: {self.target_window}", flush=True)
-                self.key_sender.focus_window(self.target_window)
-            # Use QTimer to delay the key send to prevent Enter key leak
-            QTimer.singleShot(500, lambda: self._send_key_after_hide(item))
+            self.closed.emit()
+            # Delay key send to avoid leaking the trigger/click into the target app.
+            QTimer.singleShot(150, lambda i=item, w=target_window: self._send_key_after_hide(i, w))
 
-    def _send_key_after_hide(self, item):
-        """Send key after overlay is fully hidden to prevent key leak"""
-        print(f"SENDING KEY: {item.xkey or item.name}", flush=True)
-        self.key_sender.send_key(item.xkey or item.name, self.target_window)
-        self.closed.emit()
+    def _send_key_after_hide(self, item, target_window=None):
+        """Send key after overlay is fully hidden/released to prevent key leak"""
+        try:
+            if target_window:
+                print(f"RESTORE FOCUS: {target_window}", flush=True)
+                self.key_sender.focus_window(target_window)
+            print(f"SENDING KEY: {item.xkey or item.name}", flush=True)
+            self.key_sender.send_key(item.xkey or item.name, target_window)
+        except Exception as e:
+            print(f"ERROR sending key after hide: {e}", flush=True)
 
     def keyPressEvent(self, event):
         key = event.key()
